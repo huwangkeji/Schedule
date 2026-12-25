@@ -1,0 +1,41 @@
+# 排期本 · 定时任务示例
+#
+# 说明：打开页面时系统会自动补齐当天的排期，所以不配定时任务也能正常用。
+# 配了只是提前把后面几天的排期准备好，顺便每天自动留一份备份。
+#
+# Linux（crontab -e），把 /var/www/paiqiben 换成实际路径：
+#
+#   # 每分钟扫一次今天还没勾的时间格，发到点提醒和逾期提醒（V1.5）
+#   * * * * * cd /var/www/paiqiben && /usr/bin/php bin/notify.php >> storage/logs/notify.log 2>&1
+#
+#   # 每天 06:05 补齐今天到未来 6 天的排期
+#   5 6 * * * cd /var/www/paiqiben && /usr/bin/php bin/ensure-plans.php $(date +\%F) $(date -d '+6 day' +\%F) >> storage/logs/cron.log 2>&1
+#
+#   # 每 10 分钟扫一次主动告警（连续漏发、某个钟点老漏发、AI 通道全失败），按渠道推送（V1.6）
+#   */10 * * * * cd /var/www/paiqiben && /usr/bin/php bin/alert.php >> storage/logs/alert.log 2>&1
+#
+#   # 每 5 分钟重试一次失败的 Webhook 投递（V1.6）
+#   */5 * * * * cd /var/www/paiqiben && /usr/bin/php bin/webhooks.php >> storage/logs/webhooks.log 2>&1
+#
+#   # 每天 03:30 导出一次备份，落在 storage/backups/
+#   30 3 * * * cd /var/www/paiqiben && /usr/bin/php bin/backup.php >> storage/logs/cron.log 2>&1
+#
+# Windows（phpstudy 环境），用"任务计划程序"或命令行创建，把路径换成实际安装位置：
+#
+#   schtasks /Create /SC MINUTE /MO 1 /TN "排期本-推送提醒" ^
+#     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\notify.php\""
+#
+#   schtasks /Create /SC DAILY /TN "排期本-补齐排期" /ST 06:05 ^
+#     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\ensure-plans.php\""
+#
+#   schtasks /Create /SC MINUTE /MO 10 /TN "排期本-主动告警" ^
+#     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\alert.php\""
+#
+#   schtasks /Create /SC MINUTE /MO 5 /TN "排期本-Webhook重试" ^
+#     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\webhooks.php\""
+#
+#   schtasks /Create /SC DAILY /TN "排期本-导出备份" /ST 03:30 ^
+#     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\backup.php\""
+#
+# 注意：Windows 下 php.exe 的路径要写完整；脚本会读取项目根目录的 .env，
+# 所以任务里的"起始于"最好填项目根目录，或者直接用完整路径调用 php.exe。

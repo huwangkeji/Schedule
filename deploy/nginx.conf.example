@@ -1,0 +1,37 @@
+# 排期本 · Nginx 站点配置示例
+#
+# 关键点：root 必须指向项目里的 public 目录，接口和页面都在这个目录下。
+# phpstudy 用户：在「网站」里新建站点，根目录选 public，伪静态选下面 location / 那一段即可。
+
+server {
+    listen 80;
+    server_name 127.0.0.1;
+
+    # Windows 示例（phpstudy）
+    root D:/paiqiben/public;
+    # Linux 示例：root /var/www/paiqiben/public;
+
+    index index.php index.html;
+
+    charset utf-8;
+    client_max_body_size 8m;
+
+    # 页面与接口都走前端控制器
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        # phpstudy 的 PHP-FPM 端口按实际填写；Linux 上常见写法：
+        #   fastcgi_pass unix:/run/php/php8.1-fpm.sock;
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        include fastcgi_params;
+    }
+
+    # 备份文件和日志都在 public 之外，这里再挡一层习惯性探测
+    location ~ /\.(env|git|htaccess) {
+        deny all;
+    }
+}

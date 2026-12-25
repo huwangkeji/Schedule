@@ -1,0 +1,20 @@
+# 排期本 · Apache 伪静态规则（phpstudy 选 Apache 时用）
+# 放在 public 目录下，Apache 需要开启 mod_rewrite 且允许 .htaccess（AllowOverride All）
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # 已存在的文件（页面、样式、脚本）直接返回
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+
+    # 其余请求交给前端控制器
+    RewriteRule ^ index.php [QSA,L]
+</IfModule>
+
+# 不让浏览器缓存接口结果（需要 mod_headers，没有就自动跳过）
+<IfModule mod_headers.c>
+    <FilesMatch "\.(json)$">
+        Header set Cache-Control "no-store"
+    </FilesMatch>
+</IfModule>

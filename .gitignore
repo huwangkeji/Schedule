@@ -1,0 +1,4 @@
+.env
+storage/backups/*.json
+storage/logs/*.log
+*.zip

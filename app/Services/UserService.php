@@ -244,6 +244,10 @@ final class UserService
         }
 
         $after = $this->find($id);
+        // 改了密码或停了用：这个人所有设备上的「七天免登录」令牌立刻作废
+        if ($newPassword !== null || $status === 'disabled') {
+            Auth::revokeRememberTokens($id);
+        }
         $changed = [];
         if ((string) $before['role'] !== (string) $after['role']) {
             $changed[] = '角色 ' . (self::ROLE_LABELS[(string) $before['role']] ?? $before['role'])

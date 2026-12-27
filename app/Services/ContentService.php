@@ -7,6 +7,7 @@ use App\Core\ApiException;
 use App\Core\Clock;
 use App\Core\Db;
 use App\Core\Schema;
+use App\Support\IdList;
 
 /**
  * 排期格内容槽 + 内容库。
@@ -24,6 +25,8 @@ final class ContentService
     public const MAX_NOTE = 255;
     public const MAX_TAGS = 255;
     public const SOURCES = ['manual', 'library', 'reuse'];
+    /** 内容库页面默认每页条数。 */
+    public const DEFAULT_PER_PAGE = 15;
 
     /** 「同时间档」：计划时间相差不超过这么多分钟才算同一档。 */
     private const REUSE_WINDOW = 60;
@@ -215,11 +218,15 @@ final class ContentService
     // ------------------------------------------------------------ 内容库
 
     /**
-     * 内容库列表：支持搜索与按账号筛选。
+     * 内容库列表：支持搜索、按账号筛选、分页。
      * account_id：all（默认）/ general（只要通用）/ 具体账号 id；with_general=1 时把通用的一起带上。
+     * 传了 page 才分页（内容库页面）；不传就按老规矩取前 N 条（时间格里的「从内容库选」还在用）。
      */
     public function listLibrary(array $query): array
     {
+        Schema::ensureContent();
+        $columnsReady = Schema::ensureContentColumns();
+
         $where = [];
         $params = [];
 
@@ -250,21 +257,52 @@ final class ContentService
             $params[] = $like;
         }
 
-        $limit = 50;
-        if (isset($query['limit']) && $query['limit'] !== '') {
-            $limit = $this->intValue($query['limit'], 'limit');
-            if ($limit < 1 || $limit > 200) {
+        $paged = isset($query['page']) && $query['page'] !== '';
+        $perPage = 50;
+        if (isset($query['per_page']) && $query['per_page'] !== '') {
+            $perPage = $this->intValue($query['per_page'], 'per_page');
+            if ($perPage < 1 || $perPage > 200) {
+                throw ApiException::unprocessable('每页条数必须在 1 到 200 之间');
+            }
+        } elseif ($paged) {
+            $perPage = self::DEFAULT_PER_PAGE;
+        } elseif (isset($query['limit']) && $query['limit'] !== '') {
+            $perPage = $this->intValue($query['limit'], 'limit');
+            if ($perPage < 1 || $perPage > 200) {
                 throw ApiException::unprocessable('limit 必须在 1 到 200 之间');
             }
         }
 
-        $sql = 'SELECT cl.id, cl.account_id, cl.title, cl.body, cl.cover_url, cl.tags, cl.created_at, cl.updated_at,
-                       a.name AS account_name, p.name AS platform_name
+        $page = 1;
+        if ($paged) {
+            $page = $this->intValue($query['page'], 'page');
+            if ($page < 1) {
+                throw ApiException::unprocessable('页码必须大于等于 1');
+            }
+        }
+
+        $total = null;
+        $pages = 1;
+        if ($paged) {
+            $countStmt = Db::pdo()->prepare(
+                'SELECT COUNT(*) FROM content_library cl' . ($where !== [] ? ' WHERE ' . implode(' AND ', $where) : '')
+            );
+            $countStmt->execute($params);
+            $total = (int) $countStmt->fetchColumn();
+            $pages = max(1, (int) ceil($total / $perPage));
+            if ($page > $pages) {
+                $page = $pages; // 删完最后一条后自动落回上一页，不会出现空白页
+            }
+        }
+        $offset = $paged ? ($page - 1) * $perPage : 0;
+
+        $sql = 'SELECT ' . $this->libraryColumns($columnsReady) . '
                 FROM content_library cl
                 LEFT JOIN accounts a ON a.id = cl.account_id
                 LEFT JOIN platforms p ON p.id = a.platform_id'
             . ($where !== [] ? ' WHERE ' . implode(' AND ', $where) : '')
-            . ' ORDER BY cl.updated_at DESC, cl.id DESC LIMIT ' . $limit;
+            . ' ORDER BY cl.updated_at DESC, cl.id DESC LIMIT ' . $perPage
+            . ($offset > 0 ? ' OFFSET ' . $offset : '');
 
         $stmt = Db::pdo()->prepare($sql);
         $stmt->execute($params);
@@ -272,7 +310,74 @@ final class ContentService
         foreach ($stmt->fetchAll() as $row) {
             $out[] = $this->presentLibrary($row);
         }
-        return ['contents' => $out, 'count' => count($out)];
+
+        $result = ['contents' => $out, 'count' => count($out)];
+        if ($paged) {
+            $result['total'] = $total;
+            $result['page'] = $page;
+            $result['per_page'] = $perPage;
+            $result['total_pages'] = $pages;
+        }
+        return $result;
+    }
+
+    /** 标记已发 / 取消已发：只记时间，不动内容本身，也不改排序用的 updated_at。 */
+    public function setPublished(int $id, bool $published): array
+    {
+        Schema::ensureContent();
+        if (!Schema::ensureContentColumns()) {
+            throw ApiException::unprocessable(
+                '内容库还缺「已发标记」字段：请在 phpMyAdmin 里执行 database/migrations/014_content_analysis.sql'
+            );
+        }
+        $this->findLibrary($id);
+        Db::pdo()->prepare('UPDATE content_library SET published_at = ? WHERE id = ?')
+            ->execute([$published ? Clock::utcNow() : null, $id]);
+        return $this->findLibrary($id);
+    }
+
+    /**
+     * 批量标记已发 / 取消已发：只动 published_at，不改内容，也不改排序用的 updated_at。
+     * 返回真正改动的条数（本来就是已发的不会再算一次）。
+     */
+    public function batchSetPublished(array $ids, bool $published): int
+    {
+        Schema::ensureContent();
+        if (!Schema::ensureContentColumns()) {
+            throw ApiException::unprocessable(
+                '内容库还缺「已发标记」字段：请在 phpMyAdmin 里执行 database/migrations/014_content_analysis.sql'
+            );
+        }
+        $ids = IdList::clean($ids);
+        if ($ids === []) {
+            return 0;
+        }
+
+        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+        if ($published) {
+            $stmt = Db::pdo()->prepare(
+                "UPDATE content_library SET published_at = ? WHERE id IN ({$placeholders}) AND published_at IS NULL"
+            );
+            $stmt->execute(array_merge([Clock::utcNow()], $ids));
+        } else {
+            $stmt = Db::pdo()->prepare(
+                "UPDATE content_library SET published_at = NULL WHERE id IN ({$placeholders}) AND published_at IS NOT NULL"
+            );
+            $stmt->execute($ids);
+        }
+        return $stmt->rowCount();
+    }
+
+    /** 列表与详情共用的字段：新列没补上时就不查，页面照常能用。 */
+    private function libraryColumns(bool $columnsReady): string
+    {
+        $columns = 'cl.id, cl.account_id, cl.title, cl.body, cl.cover_url, cl.tags, cl.created_at, cl.updated_at,
+                    a.name AS account_name, p.name AS platform_name';
+        if ($columnsReady) {
+            $columns .= ', cl.published_at, cl.analysis_status, cl.analysis_requested_at, cl.analysis_started_at,
+                          cl.analysis_finished_at, cl.analysis_error, cl.analysis_model, cl.analysis_score, cl.analysis_heat';
+        }
+        return $columns;
     }
 
     public function createLibrary(array $payload): array
@@ -327,6 +432,23 @@ final class ContentService
         return ['deleted' => true, 'id' => $id];
     }
 
+    /**
+     * 批量删内容库条目：已经挂到时间格上的内容是复制的一份，不受影响；
+     * 分析结果跟内容在同一行，一起删掉。返回真正删掉的条数。
+     */
+    public function batchDeleteLibrary(array $ids): int
+    {
+        Schema::ensureContent();
+        $ids = IdList::clean($ids);
+        if ($ids === []) {
+            return 0;
+        }
+        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+        $stmt = Db::pdo()->prepare("DELETE FROM content_library WHERE id IN ({$placeholders})");
+        $stmt->execute($ids);
+        return $stmt->rowCount();
+    }
+
     // ------------------------------------------------------------ 内部
 
     private function requireSlot(int $slotId): array
@@ -346,9 +468,9 @@ final class ContentService
 
     private function findLibrary(int $id): array
     {
+        Schema::ensureContent();
         $stmt = Db::pdo()->prepare(
-            'SELECT cl.id, cl.account_id, cl.title, cl.body, cl.cover_url, cl.tags, cl.created_at, cl.updated_at,
-                    a.name AS account_name, p.name AS platform_name
+            'SELECT ' . $this->libraryColumns(Schema::ensureContentColumns()) . '
              FROM content_library cl
              LEFT JOIN accounts a ON a.id = cl.account_id
              LEFT JOIN platforms p ON p.id = a.platform_id
@@ -413,7 +535,7 @@ final class ContentService
     {
         $title = (string) $row['title'];
         $body = (string) ($row['body'] ?? '');
-        return [
+        $out = [
             'id' => (int) $row['id'],
             'account_id' => $row['account_id'] === null ? null : (int) $row['account_id'],
             'account_name' => $row['account_name'] ?? null,
@@ -425,7 +547,36 @@ final class ContentService
             'summary' => $this->summary($title, $body),
             'created_at' => Clock::toBeijing($row['created_at']),
             'updated_at' => Clock::toBeijing($row['updated_at']),
+            // V1.7.1：已发标记 + AI 分析。新列没补上时统一给空值，前端照常能用
+            'published' => false,
+            'published_at' => null,
+            'analysis_status' => 'none',
+            'analysis_score' => null,
+            'analysis_heat' => null,
+            'analysis_error' => null,
+            'analysis_model' => null,
+            'analysis_requested_at' => null,
+            'analysis_finished_at' => null,
         ];
+
+        if (array_key_exists('analysis_status', $row)) {
+            $publishedAt = $row['published_at'] ?? null;
+            $out['published'] = $publishedAt !== null && $publishedAt !== '';
+            $out['published_at'] = $out['published'] ? Clock::toBeijing($publishedAt) : null;
+            $out['analysis_status'] = (string) ($row['analysis_status'] ?? 'none');
+            $out['analysis_score'] = $row['analysis_score'] === null ? null : (int) $row['analysis_score'];
+            $out['analysis_heat'] = $row['analysis_heat'] === null ? null : (int) $row['analysis_heat'];
+            $out['analysis_error'] = ($row['analysis_error'] ?? null) !== null && $row['analysis_error'] !== ''
+                ? (string) $row['analysis_error'] : null;
+            $out['analysis_model'] = ($row['analysis_model'] ?? null) !== null && $row['analysis_model'] !== ''
+                ? (string) $row['analysis_model'] : null;
+            $out['analysis_requested_at'] = ($row['analysis_requested_at'] ?? null) !== null
+                ? Clock::toBeijing($row['analysis_requested_at']) : null;
+            $out['analysis_finished_at'] = ($row['analysis_finished_at'] ?? null) !== null
+                ? Clock::toBeijing($row['analysis_finished_at']) : null;
+        }
+
+        return $out;
     }
 
     /** 行内摘要：标题优先，没有标题就取正文前 20 个字。 */

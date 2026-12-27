@@ -17,13 +17,7 @@ final class SessionController
         $count = (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
         $userId = Auth::userId();
         if ($userId === null) {
-            return [
-                'authenticated' => false,
-                'needs_setup' => $count === 0,
-                'csrf_token' => Auth::csrfToken(),
-                'today' => \App\Core\Clock::today(),
-                'now_time' => \App\Core\Clock::nowTime(),
-            ];
+            return $this->guestState($count);
         }
         try {
             $stmt = $pdo->prepare('SELECT id, login, preferences_json, role, status, display_name FROM users WHERE id = ?');
@@ -37,25 +31,13 @@ final class SessionController
         }
         if ($user === false) {
             Auth::logout();
-            return [
-                'authenticated' => false,
-                'needs_setup' => $count === 0,
-                'csrf_token' => Auth::csrfToken(),
-                'today' => \App\Core\Clock::today(),
-                'now_time' => \App\Core\Clock::nowTime(),
-            ];
+            return $this->guestState($count);
         }
         // 停用或密码被改过：这次请求就当没登录
         $current = Auth::currentUser();
         if ($current === null || $current['status'] !== 'active') {
             Auth::logout();
-            return [
-                'authenticated' => false,
-                'needs_setup' => $count === 0,
-                'csrf_token' => Auth::csrfToken(),
-                'today' => \App\Core\Clock::today(),
-                'now_time' => \App\Core\Clock::nowTime(),
-            ];
+            return $this->guestState($count);
         }
 
         return [
@@ -69,8 +51,40 @@ final class SessionController
                 'display_name' => $current['display_name'],
             ],
             'preferences' => Repo::decodeJson($user['preferences_json']) ?: new \stdClass(),
+            'session' => Auth::sessionFlags(),
+            'wechat_login' => ['enabled' => (new \App\Services\WechatService())->enabled()],
+            'wechat_pending' => $this->pendingWechat(),
             'today' => \App\Core\Clock::today(),
             'now_time' => \App\Core\Clock::nowTime(),
+        ];
+    }
+
+    /** 没登录时也要告诉前端：能不能微信扫码、有没有等着绑定的微信。 */
+    private function guestState(int $userCount): array
+    {
+        return [
+            'authenticated' => false,
+            'needs_setup' => $userCount === 0,
+            'csrf_token' => Auth::csrfToken(),
+            'session' => Auth::sessionFlags(),
+            'wechat_login' => ['enabled' => (new \App\Services\WechatService())->enabled()],
+            'wechat_pending' => $this->pendingWechat(),
+            'today' => \App\Core\Clock::today(),
+            'now_time' => \App\Core\Clock::nowTime(),
+        ];
+    }
+
+    /** 扫码后还没绑定的微信资料（只给昵称和头像，openid 不出服务器）。 */
+    private function pendingWechat(): ?array
+    {
+        $pending = $_SESSION['wechat_pending'] ?? null;
+        if (!is_array($pending) || (int) ($pending['expires'] ?? 0) < time()) {
+            unset($_SESSION['wechat_pending']);
+            return null;
+        }
+        return [
+            'nickname' => (string) ($pending['nickname'] ?? ''),
+            'avatar' => (string) ($pending['avatar'] ?? ''),
         ];
     }
 
@@ -82,6 +96,9 @@ final class SessionController
         if ($password === '') {
             throw ApiException::unprocessable('请填写密码');
         }
+        // 公共环境（网吧等公用电脑）优先：不记账号，浏览器一关就掉线
+        $publicEnv = filter_var($request->input('public_env', false), FILTER_VALIDATE_BOOLEAN);
+        $remember = !$publicEnv && filter_var($request->input('remember', false), FILTER_VALIDATE_BOOLEAN);
 
         $pdo = Db::pdo();
         try {
@@ -125,7 +142,10 @@ final class SessionController
             throw new ApiException(403, 'account_disabled', '这个账号已被停用，请联系管理员');
         }
 
-        Auth::login((int) $user['id'], (string) $user['login'], (string) $user['password_hash']);
+        Auth::login((int) $user['id'], (string) $user['login'], (string) $user['password_hash'], [
+            'remember' => $remember,
+            'public_env' => $publicEnv,
+        ]);
         Auth::clearLoginFailure();
 
         // 最后登录时间只做记录，写不进去不影响登录
@@ -141,6 +161,8 @@ final class SessionController
         \App\Services\AuditService::log('user.login', 'user', (string) $user['id'], '登录成功：' . $login, null, [
             'login' => $login,
             'role' => $role,
+            'remember' => $remember,
+            'public_env' => $publicEnv,
         ]);
         return [
             'authenticated' => true,
@@ -152,6 +174,9 @@ final class SessionController
                 'display_name' => $user['display_name'] ?? null,
             ],
             'preferences' => Repo::decodeJson($user['preferences_json']) ?: new \stdClass(),
+            'session' => Auth::sessionFlags(),
+            'wechat_login' => ['enabled' => (new \App\Services\WechatService())->enabled()],
+            'wechat_pending' => null,
             'today' => \App\Core\Clock::today(),
             'now_time' => \App\Core\Clock::nowTime(),
         ];
@@ -161,6 +186,23 @@ final class SessionController
     {
         Auth::logout();
         return ['ok' => true];
+    }
+
+    /** 公共环境的心跳：页面还开着就定期报个到，浏览器一关没人报到就掉线。 */
+    public function heartbeat(): array
+    {
+        Auth::requireUser();
+        return ['ok' => true, 'session' => Auth::sessionFlags()];
+    }
+
+    /**
+     * 公共环境的关页面信标：页面关闭时由浏览器发出（navigator.sendBeacon）。
+     * 只记一个时间戳，不立刻踢人——刷新页面会马上取消，超过缓冲期才算真的走了。
+     */
+    public function beaconLogout(Request $request): array
+    {
+        $token = (string) $request->input('token', '');
+        return ['ok' => true, 'closing' => Auth::markClosing($token)];
     }
 
     public function changePassword(Request $request): array
@@ -195,6 +237,12 @@ final class SessionController
         }
         // 自己的会话要跟着换指纹，否则下一个请求就把自己踢下线了；其他设备的旧会话照常作废
         Auth::refreshPasswordSig($hash);
+        // 「七天免登录」同理：别的设备上的令牌全部作废，这个浏览器本来勾了就重新签一条
+        $hadRemember = Auth::hasRememberCookie();
+        Auth::revokeRememberTokens($userId);
+        if ($hadRemember) {
+            Auth::issueRememberToken($userId, $hash);
+        }
 
         \App\Services\AuditService::log(
             'user.password',

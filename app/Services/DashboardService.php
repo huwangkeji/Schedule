@@ -138,6 +138,8 @@ final class DashboardService
      */
     private function trend(array $ids, string $from, string $to, int $days): array
     {
+        // 法定节假日（开关打开）：趋势里标出来，汇总时不进漏发与完成率
+        $holidays = HolidayService::policy('skip_missed') ? HolidayService::datesBetween($from, $to) : [];
         $byDate = [];
         for ($i = 0; $i < $days; $i++) {
             $date = Clock::addDays($from, $i);
@@ -148,6 +150,8 @@ final class DashboardService
                 'rate' => null,
                 'on_time_rate' => null,
                 'rest' => false,
+                'holiday' => isset($holidays[$date]),
+                'holiday_name' => $holidays[$date] ?? null,
                 'has_data' => false,
                 '_on_time' => 0,
                 '_counted' => 0,
@@ -215,12 +219,17 @@ final class DashboardService
             $day['rest'] = $normal === 0 && $rest > 0;
             $day['rate'] = Repo::rate($day['done'], $day['total']);
             $day['on_time_rate'] = Repo::rate($day['_on_time'], $day['_counted']);
+            if ($day['holiday']) {
+                // 法定节假日不计入漏发：折线上不留点，条数仍然带着，鼠标停上去能看到
+                $day['rate'] = null;
+                $day['on_time_rate'] = null;
+            }
             $out[] = $day;
         }
         return $out;
     }
 
-    /** 汇总：休息日不进分母；准时率只算能算准时与否的格。 */
+    /** 汇总：休息日不进分母；法定节假日整天不进；准时率只算能算准时与否的格。 */
     private function summarize(array $trend): array
     {
         $total = 0;
@@ -230,7 +239,12 @@ final class DashboardService
         $delaySum = 0;
         $plannedDays = 0;
         $restDays = 0;
+        $holidayDays = 0;
         foreach ($trend as $day) {
+            if (!empty($day['holiday'])) {
+                $holidayDays++;
+                continue;
+            }
             if ($day['rest']) {
                 $restDays++;
             } elseif ($day['total'] > 0) {
@@ -252,6 +266,7 @@ final class DashboardService
             'avg_delay_minutes' => $counted > 0 ? (int) round($delaySum / $counted) : null,
             'planned_days' => $plannedDays,
             'rest_days' => $restDays,
+            'holiday_days' => $holidayDays,
         ];
     }
 
@@ -290,9 +305,14 @@ final class DashboardService
         );
         $stmt->execute(array_merge([$from, $to], $ids));
         $today = Clock::today();
+        // 法定节假日（开关打开）不算漏发，热力图里也不计
+        $holidays = HolidayService::policy('skip_missed') ? HolidayService::datesBetween($from, $to) : [];
 
         foreach ($stmt->fetchAll() as $row) {
             $date = (string) $row['plan_date'];
+            if (isset($holidays[$date])) {
+                continue;
+            }
             $minute = (int) $row['minute_of_day'];
             $hour = intdiv($minute, 60);
             if (!isset($hours[$hour])) {

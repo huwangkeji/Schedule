@@ -7,6 +7,7 @@ use App\Core\ApiException;
 use App\Core\Clock;
 use App\Core\Db;
 use App\Core\Schema;
+use App\Support\IdList;
 
 /**
  * 便签：标题 + 正文 + 待办清单 + 颜色 + 置顶。
@@ -122,6 +123,39 @@ final class NoteService
             throw ApiException::notFound('便签不存在');
         }
         return ['deleted' => true, 'id' => $id];
+    }
+
+    /**
+     * 批量置顶 / 取消置顶：只动 pinned，不改内容、不改排序用的 updated_at，也不碰版本号
+     * （别的设备上正开着编辑的便签不会被顶掉，它保存时照样能存上）。
+     * 返回真正改动的条数。
+     */
+    public function batchPin(array $ids, bool $pinned): int
+    {
+        $ids = IdList::clean($ids);
+        if ($ids === []) {
+            return 0;
+        }
+        $flag = $pinned ? 1 : 0;
+        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+        $stmt = Db::pdo()->prepare(
+            "UPDATE notes SET pinned = ? WHERE id IN ({$placeholders}) AND pinned <> ?"
+        );
+        $stmt->execute(array_merge([$flag], $ids, [$flag]));
+        return $stmt->rowCount();
+    }
+
+    /** 批量删便签。返回真正删掉的条数。 */
+    public function batchDelete(array $ids): int
+    {
+        $ids = IdList::clean($ids);
+        if ($ids === []) {
+            return 0;
+        }
+        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+        $stmt = Db::pdo()->prepare("DELETE FROM notes WHERE id IN ({$placeholders})");
+        $stmt->execute($ids);
+        return $stmt->rowCount();
     }
 
     private function find(int $id): array

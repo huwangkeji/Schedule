@@ -410,6 +410,7 @@ final class NotificationService
             'queued' => 0,
             'duplicated' => 0,
             'dnd_skipped' => 0,
+            'holiday_skipped' => 0,
             'expired' => 0,
         ];
 
@@ -421,6 +422,12 @@ final class NotificationService
         );
         $expireStmt->execute([Clock::utcAgo(self::PENDING_TTL_MINUTES)]);
         $summary['expired'] = $expireStmt->rowCount();
+
+        // 法定节假日（开关打开）：今天一条提醒都不推，也不记幂等键，节后照常
+        if (HolidayService::policy('skip_notify') && HolidayService::isHoliday($today)) {
+            $summary['holiday_skipped'] = 1;
+            return $summary;
+        }
 
         $channels = $pdo->query(
             'SELECT id, type, name, config_json, enabled FROM notification_channels WHERE enabled = 1 ORDER BY id ASC'

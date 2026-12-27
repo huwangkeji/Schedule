@@ -9,10 +9,13 @@
   var page = null;
   var els = null;
   var items = [];      // 全部便签，含尚未保存的草稿
+  var visible = [];    // 当前搜索条件下能看到的便签
   var editing = null;  // 当前正在编辑的便签
   var editorEls = null;
   var query = '';
   var draftSeq = 0;
+  var selected = {};   // 多选：被勾中的便签 id（还没保存的草稿不能选）
+  var MAX_BATCH = 200; // 一次批量操作最多选多少条，和后端 IdList::MAX 保持一致
 
   var COLORS = [
     { value: '', label: '白色' },
@@ -36,6 +39,7 @@
         el('span', { class: 'muted', text: '点开卡片即可编辑，输入后自动保存' })
       ),
       toolbar: el('div', { class: 'notes-toolbar' }),
+      batch: el('div', { class: 'sel-bar', hidden: true }),
       list: el('div'),
       editor: el('div', { hidden: true })
     };
@@ -51,14 +55,21 @@
       }
     });
     els.count = el('span', { class: 'notes-count' });
+    els.selectAll = el('input', {
+      type: 'checkbox',
+      'aria-label': '全选当前能看到的便签',
+      onChange: function () { toggleAll(els.selectAll.checked); }
+    });
+    els.pickCount = el('span', { class: 'sel-count' });
     els.toolbar.append(
       els.search,
       els.count,
       el('span', { class: 'spacer' }),
+      el('label', { class: 'sel-all' }, els.selectAll, el('span', { text: '全选' }), els.pickCount),
       el('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '新建便签', onClick: addNote })
     );
 
-    page.append(els.head, els.toolbar, els.list, els.editor);
+    page.append(els.head, els.toolbar, els.batch, els.list, els.editor);
   }
 
   function formatTime(value) {
@@ -161,10 +172,16 @@
 
   function renderList() {
     if (!page) buildShell();
+    pruneSelection();
+    renderCards();
+    renderBatch();
+  }
+
+  function renderCards() {
     App.clear(els.list);
     sortItems();
 
-    var visible = items.filter(matches);
+    visible = items.filter(matches);
     if (els.count) {
       els.count.textContent = query
         ? '匹配 ' + visible.length + ' / 共 ' + items.length + ' 条'
@@ -210,10 +227,21 @@
     var bodyText = item.title ? item.body : restLines(item.body);
     var doneCount = item.items.filter(function (todo) { return todo.done; }).length;
 
-    return el('div', {
-      class: 'card note-card' + colorClass(item) + (item.pinned ? ' is-pinned' : ''),
+    var root = el('div', {
+      class: 'card note-card' + colorClass(item)
+        + (item.pinned ? ' is-pinned' : '')
+        + (selected[item.id] ? ' is-selected' : ''),
       onClick: function () { openEditor(item); }
     },
+      item.id
+        ? el('label', {
+          class: 'sel-check',
+          title: '选择这条',
+          onClick: function (e) { e.stopPropagation(); } // 勾选不要顺带打开编辑页
+        },
+          el('input', { type: 'checkbox', checked: !!selected[item.id], 'aria-label': '选择这条便签' })
+        )
+        : null,
       el('div', { class: 'note-card-title', text: title || '（空白便签）' }),
       bodyText ? el('div', { class: 'note-card-body', text: bodyText }) : null,
       item.items.length
@@ -234,6 +262,150 @@
         })
       )
     );
+
+    var box = root.querySelector('.sel-check input');
+    if (box) {
+      box.addEventListener('change', function () {
+        setPicked(item.id, box.checked);
+        root.classList.toggle('is-selected', !!selected[item.id]);
+      });
+    }
+    return root;
+  }
+
+  // ------------------------------------------------------------ 多选与批量操作
+
+  function selectedIds() {
+    return Object.keys(selected).map(Number).filter(function (id) { return selected[id] === true; });
+  }
+
+  /** 只留还存在的 id：删掉、重新加载之后不会留下勾不上的「幽灵」选项。 */
+  function pruneSelection() {
+    var alive = {};
+    items.forEach(function (item) { if (item.id) alive[item.id] = true; });
+    Object.keys(selected).forEach(function (id) {
+      if (!alive[id]) delete selected[id];
+    });
+  }
+
+  function clearSelection() {
+    selected = {};
+  }
+
+  function setPicked(id, on) {
+    if (on) {
+      if (!selected[id] && selectedIds().length >= MAX_BATCH) {
+        App.toast('一次最多选 ' + MAX_BATCH + ' 条', 'warn');
+        renderList(); // 把刚勾上的那个恢复回去
+        return;
+      }
+      selected[id] = true;
+    } else {
+      delete selected[id];
+    }
+    renderBatch();
+  }
+
+  /** 全选 / 取消全选只管当前能看到的便签：勾上就把它们都选上，取消只把它们取消，别处选的不动（草稿不能选）。 */
+  function toggleAll(on) {
+    var skipped = false;
+    visible.forEach(function (item) {
+      if (!item.id) return; // 还没保存的草稿不能选
+      if (on) {
+        if (selected[item.id]) return;
+        if (selectedIds().length >= MAX_BATCH) { skipped = true; return; }
+        selected[item.id] = true;
+      } else {
+        delete selected[item.id];
+      }
+    });
+    if (skipped) App.toast('一次最多选 ' + MAX_BATCH + ' 条', 'warn');
+    renderList();
+  }
+
+  function renderBatch() {
+    if (!els || !els.batch) return;
+    var ids = selectedIds();
+    var savedVisible = visible.filter(function (item) { return !!item.id; }).length;
+    var pickedVisible = visible.filter(function (item) { return selected[item.id]; }).length;
+
+    if (els.selectAll) {
+      els.selectAll.checked = savedVisible > 0 && pickedVisible === savedVisible;
+      els.selectAll.disabled = !savedVisible;
+    }
+    if (els.pickCount) {
+      els.pickCount.textContent = ids.length ? '已选 ' + ids.length + ' 条' : '';
+    }
+
+    App.clear(els.batch);
+    els.batch.hidden = ids.length === 0;
+    if (!ids.length) return;
+
+    els.batch.append(
+      el('span', { class: 'sel-count', text: '已选 ' + ids.length + ' 条' }),
+      el('button', { type: 'button', class: 'btn btn-sm', text: '置顶', onClick: function () { runBatch('pin'); } }),
+      el('button', { type: 'button', class: 'btn btn-sm', text: '取消置顶', onClick: function () { runBatch('unpin'); } }),
+      el('button', { type: 'button', class: 'btn btn-sm', text: '复制内容', onClick: copySelected }),
+      el('button', { type: 'button', class: 'btn btn-sm btn-danger', text: '删除', onClick: function () { runBatch('delete'); } }),
+      el('span', { class: 'spacer' }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        text: '取消选择',
+        onClick: function () { clearSelection(); renderList(); }
+      })
+    );
+  }
+
+  async function runBatch(action) {
+    var ids = selectedIds();
+    if (!ids.length) return;
+
+    if (action === 'delete') {
+      var ok = await App.confirm('确定删除选中的 ' + ids.length + ' 条便签吗？删除后无法恢复。', {
+        title: '批量删除便签',
+        danger: true,
+        confirmText: '删除'
+      });
+      if (!ok) return;
+    }
+
+    try {
+      var res = await App.api('POST', '/api/notes/batch', { ids: ids, action: action });
+      App.toast((res && res.message) || '操作完成');
+      clearSelection();
+      await load();
+    } catch (err) {
+      App.toast(err.message || '批量操作失败', 'error');
+    }
+  }
+
+  /** 一条便签的纯文本：标题、正文、待办清单。 */
+  function noteText(item) {
+    var parts = [];
+    if ((item.title || '').trim()) parts.push(item.title.trim());
+    if ((item.body || '').trim()) parts.push(item.body.trim());
+    (item.items || []).forEach(function (todo) {
+      if ((todo.text || '').trim()) parts.push((todo.done ? '[x] ' : '[ ] ') + todo.text.trim());
+    });
+    return parts.join('\n');
+  }
+
+  function copySelected() {
+    var texts = items
+      .filter(function (item) { return selected[item.id]; })
+      .map(noteText)
+      .filter(function (text) { return text !== ''; });
+
+    if (!texts.length) {
+      App.toast('选中的便签都是空的', 'warn');
+      return;
+    }
+    App.copyText(texts.join('\n\n')).then(function () {
+      App.toast('已复制 ' + texts.length + ' 条便签');
+    }, function () {
+      App.toast('复制失败：浏览器不让写剪贴板，请手动选中复制', 'error');
+    });
   }
 
   // ------------------------------------------------------------ 编辑页
@@ -250,6 +422,7 @@
     App.clear(els.editor);
     els.list.hidden = true;
     els.toolbar.hidden = true;
+    els.batch.hidden = true;
     els.editor.hidden = false;
 
     var status = el('div', { class: 'note-status', text: item.id ? '已保存 · ' + formatTime(item.updated_at) : '新便签，输入内容后自动保存' });

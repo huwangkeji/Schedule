@@ -391,6 +391,7 @@ final class PlanService
                 'result' => $result,
                 'day_type' => $p['rest'] ? 'rest' : 'normal',
                 'override' => $p['override'],
+                'statutory' => !empty($p['statutory']),
             ];
         }
         return $out;
@@ -428,6 +429,7 @@ final class PlanService
             $override = $this->calendar->resolve($accountId, $date);
             $effective = TimeGen::forDate($config, $date);
             $rest = false;
+            $statutory = false;
             $overrideError = null;
             if ($override !== null) {
                 if ($override['type'] === CalendarService::TYPE_HOLIDAY) {
@@ -437,6 +439,11 @@ final class PlanService
                     $effective = $applied['config'];
                     $overrideError = $applied['error'];
                 }
+            } elseif (HolidayService::isStatutoryRest($date)) {
+                // 法定节假日（开关打开）：没有单独安排例外就按休息日处理，不强制更新排期。
+                // 已经排好的日子不动：这里只影响「自动生成」，手工排的排期一律不碰。
+                $rest = true;
+                $statutory = true;
             }
 
             $participants[] = [
@@ -445,6 +452,7 @@ final class PlanService
                 'config' => $config,
                 'effective' => $effective,
                 'rest' => $rest,
+                'statutory' => $statutory,
                 'override' => $override,
                 'override_error' => $overrideError,
             ];

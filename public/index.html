@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f6f2ea">
   <title>排期本 · 多账号定时发布管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f7d4f'/%3E%3Cpath d='M9 17l5 5 9-11' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="assets/css/app.css?v=1.6.1">
+  <link rel="stylesheet" href="assets/css/app.css?v=1.7.2">
   <script>
     /* 先按本地记住的主题上色，免得页面先白一下再变深 */
     (function () {
@@ -39,6 +39,7 @@
         <div id="setup-hint" class="notice notice-warn" hidden>
           还没有管理员账号。请在服务器上执行：<code>php bin/init-admin.php 登录名 密码</code>
         </div>
+        <div id="wechat-pending" class="notice notice-warn" hidden></div>
         <form id="login-form" class="form" autocomplete="on">
           <label class="field">
             <span class="field-label">登录名</span>
@@ -48,8 +49,20 @@
             <span class="field-label">密码</span>
             <input type="password" name="password" id="login-password" autocomplete="current-password" required>
           </label>
+          <label class="checkbox login-remember">
+            <input type="checkbox" id="login-remember">
+            <span>七天免登录</span>
+          </label>
           <div id="login-error" class="form-error" hidden></div>
           <button type="submit" class="btn btn-primary btn-block" id="login-submit">登录</button>
+          <div class="login-extra" id="login-extra">
+            <button type="button" class="btn btn-block" id="login-public">公共环境登录</button>
+            <p class="field-hint">公共环境：不记账号，关闭浏览器约半分钟内自动掉线，适合网吧等公用电脑。</p>
+            <button type="button" class="btn btn-wechat btn-block" id="login-wechat" hidden>
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M9.4 4C5.8 4 3 6.4 3 9.4c0 1.7.9 3.2 2.4 4.1L4.9 15.5l2.2-1.1c.7.2 1.5.3 2.3.3.3 0 .6 0 .9-.1-.2-.6-.3-1.2-.3-1.8 0-3 2.9-5.4 6.4-5.4.3 0 .7 0 1 .1C17 5.4 13.6 4 9.4 4z" fill="currentColor"/><path d="M16.4 8.6c-2.9 0-5.3 2-5.3 4.5s2.4 4.5 5.3 4.5c.6 0 1.2-.1 1.7-.2l1.8.9-.4-1.6c1.3-.8 2.1-2.1 2.1-3.6 0-2.5-2.4-4.5-5.2-4.5z" fill="currentColor"/></svg>
+              <span>微信扫码登录</span>
+            </button>
+          </div>
         </form>
       </div>
     </section>
@@ -133,24 +146,25 @@
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
   <div id="modal-root" class="modal-root" hidden></div>
 
-  <script src="assets/js/core.js?v=1.6.1"></script>
-  <script src="assets/js/ruleform.js?v=1.6.1"></script>
-  <script src="assets/js/day.js?v=1.6.1"></script>
-  <script src="assets/js/week.js?v=1.6.1"></script>
-  <script src="assets/js/accounts.js?v=1.6.1"></script>
-  <script src="assets/js/publish.js?v=1.6.1"></script>
-  <script src="assets/js/dashboard.js?v=1.6.1"></script>
-  <script src="assets/js/alerts.js?v=1.6.1"></script>
-  <script src="assets/js/ical.js?v=1.6.1"></script>
-  <script src="assets/js/openapi.js?v=1.6.1"></script>
-  <script src="assets/js/admin.js?v=1.6.1"></script>
-  <script src="assets/js/notes.js?v=1.6.1"></script>
-  <script src="assets/js/ai.js?v=1.6.1"></script>
-  <script src="assets/js/ai-settings.js?v=1.6.1"></script>
-  <script src="assets/js/memory.js?v=1.6.1"></script>
-  <script src="assets/js/contents.js?v=1.6.1"></script>
-  <script src="assets/js/notify.js?v=1.6.1"></script>
-  <script src="assets/js/settings.js?v=1.6.1"></script>
-  <script src="assets/js/app.js?v=1.6.1"></script>
+  <script src="assets/js/core.js?v=1.7.2"></script>
+  <script src="assets/js/ruleform.js?v=1.7.2"></script>
+  <script src="assets/js/day.js?v=1.7.2"></script>
+  <script src="assets/js/week.js?v=1.7.2"></script>
+  <script src="assets/js/accounts.js?v=1.7.2"></script>
+  <script src="assets/js/publish.js?v=1.7.2"></script>
+  <script src="assets/js/dashboard.js?v=1.7.2"></script>
+  <script src="assets/js/alerts.js?v=1.7.2"></script>
+  <script src="assets/js/ical.js?v=1.7.2"></script>
+  <script src="assets/js/openapi.js?v=1.7.2"></script>
+  <script src="assets/js/admin.js?v=1.7.2"></script>
+  <script src="assets/js/notes.js?v=1.7.2"></script>
+  <script src="assets/js/ai.js?v=1.7.2"></script>
+  <script src="assets/js/ai-settings.js?v=1.7.2"></script>
+  <script src="assets/js/memory.js?v=1.7.2"></script>
+  <script src="assets/js/contents.js?v=1.7.2"></script>
+  <script src="assets/js/notify.js?v=1.7.2"></script>
+  <script src="assets/js/holidays.js?v=1.7.2"></script>
+  <script src="assets/js/settings.js?v=1.7.2"></script>
+  <script src="assets/js/app.js?v=1.7.2"></script>
 </body>
 </html>

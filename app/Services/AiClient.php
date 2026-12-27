@@ -54,10 +54,107 @@ final class AiClient
      * 发起一次对话。
      *
      * @param array $channel 通道配置（含 api_key）
-     * @param array $options max_tokens / temperature / top_p / timeout
-     * @return array{text:string, usage:array{prompt:int, completion:int, total:int}, duration_ms:int, model:string}
+     * @param array $options max_tokens / temperature / top_p / timeout / thinking（覆盖通道的深度思考开关）
+     * @return array{text:string, usage:array{prompt:int, completion:int, total:int}, duration_ms:int, model:string, finish_reason:string, truncated:bool, reasoning:string}
      */
     public static function chat(array $channel, string $system, string $user, array $options = []): array
+    {
+        $result = self::attempt($channel, $system, $user, $options);
+        if ($result['text'] === '') {
+            throw new AiException((string) ($result['error'] ?? '模型没有返回内容'), (int) $result['status']);
+        }
+        return $result;
+    }
+
+    /**
+     * 稳妥版对话：模型只回了思考内容、或者回答被 Max Tokens 截断时，自动换姿势再试。
+     *
+     * 试的顺序：
+     *   1) 按通道原样发（Max Tokens 用通道配置，不再用调用方给的小额度去压模型）
+     *   2) 关掉深度思考、额度不低于 32000 再发（有些模型一思考就把额度吃光）
+     *   3) 开着深度思考、额度固定 32000 再发（通道额度被网关嫌大、或通道额度填小了都能救）
+     * 接口报 400（请求体被拒）也换下一种姿势再试；连不上、Key 不对、限流这类硬错误不重试，直接抛。
+     * 三次都不行才报错，并且把「已经试过什么、接下来该改哪里」写进报错里。
+     *
+     * @param array $options 同 chat()，另有 allow_reasoning：正文为空时允许拿思考内容当答案
+     * @return array<string, mixed> 同 chat()，另有 attempts / partial / source
+     */
+    public static function chatRobust(array $channel, string $system, string $user, array $options = []): array
+    {
+        $allowReasoning = !empty($options['allow_reasoning']);
+        // 调用方给的小额度最容易把思考模型的回答截断：这里一律用通道配置
+        unset($options['max_tokens']);
+        $options['timeout'] = max((int) ($options['timeout'] ?? 90), 90);
+
+        $channelMax = (int) ($channel['max_tokens'] ?? 0);
+        $plans = [
+            [],
+            ['thinking' => false, 'max_tokens' => max(32000, $channelMax)],
+            ['thinking' => true, 'max_tokens' => 32000],
+        ];
+
+        $last = null;
+        $attempts = 0;
+        foreach ($plans as $extra) {
+            $attempts++;
+            $opts = $options;
+            foreach ($extra as $key => $value) {
+                $opts[$key] = $value;
+            }
+            $result = self::attempt($channel, $system, $user, $opts);
+            $result['attempts'] = $attempts;
+
+            if ($result['fatal']) {
+                // 400 是「请求体不对」：换一种姿势可能就过了；其它硬错误不浪费时间
+                if ((int) $result['status'] === 400) {
+                    $last = $result;
+                    continue;
+                }
+                throw new AiException((string) ($result['error'] ?? '模型调用失败'), (int) $result['status']);
+            }
+            if ($result['text'] !== '' && !$result['truncated']) {
+                return $result;
+            }
+            $last = $result;
+        }
+
+        if ($last === null) {
+            throw new AiException('模型调用失败', 0);
+        }
+        if (!empty($last['fatal'])) {
+            throw new AiException(
+                '模型接口三次都没接住请求（按通道原样、关掉深度思考、换个 Max Tokens 都试过）。最后一次的原因：'
+                . (string) ($last['error'] ?? '未知错误'),
+                (int) $last['status']
+            );
+        }
+        // 被截断但有内容：总比什么都没有强，交给调用方判断能不能用
+        if ($last['text'] !== '') {
+            $last['partial'] = true;
+            return $last;
+        }
+        // 只回了思考内容：思考里有时候带着完整答案
+        if ($allowReasoning && trim((string) $last['reasoning']) !== '') {
+            $last['text'] = (string) $last['reasoning'];
+            $last['source'] = 'reasoning';
+            return $last;
+        }
+
+        $message = '模型没有返回可用内容（已自动试了 3 次：按通道原样、关掉深度思考、换个 Max Tokens 再试）。'
+            . '请到「系统设置 → AI 模型通道」把 Max Tokens 调大（建议 8000 以上），或关掉深度思考后再试。';
+        if (trim((string) ($last['error'] ?? '')) !== '') {
+            $message .= '最后一次的原因：' . $last['error'];
+        }
+        throw new AiException($message, (int) $last['status']);
+    }
+
+    /**
+     * 发一次请求并把结果拆开：正文、思考内容、用量、是否截断。
+     * 正文为空不算失败：原因放进 error，由调用方决定要不要重试。
+     *
+     * @return array<string, mixed>
+     */
+    private static function attempt(array $channel, string $system, string $user, array $options): array
     {
         $protocol = self::normalizeProtocol((string) ($channel['protocol'] ?? 'openai'));
         $spec = self::PROTOCOL_SPEC[$protocol];
@@ -66,31 +163,47 @@ final class AiClient
         $raw = (string) json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
         $res = Http::request('POST', $url, self::headers($channel, $spec['auth']), $raw, (int) ($options['timeout'] ?? 90));
+        $base = [
+            'text' => '',
+            'usage' => ['prompt' => 0, 'completion' => 0, 'total' => 0],
+            'duration_ms' => (int) ($res['duration_ms'] ?? 0),
+            'model' => (string) ($channel['model'] ?? ''),
+            'finish_reason' => '',
+            'truncated' => false,
+            'reasoning' => '',
+            'status' => (int) ($res['status'] ?? 0),
+            'error' => null,
+            'fatal' => false,
+        ];
+
         if ($res['error'] !== null || $res['status'] === 0) {
-            throw new AiException('连不上模型接口：' . ($res['error'] ?? '没有响应'), 0);
+            $base['error'] = '连不上模型接口：' . ($res['error'] ?? '没有响应');
+            $base['fatal'] = true;
+            return $base;
         }
 
-        $json = json_decode($res['body'], true);
+        $json = json_decode((string) $res['body'], true);
         if ($res['status'] >= 400) {
-            throw new AiException(self::errorMessage($res['status'], is_array($json) ? $json : null, $res['body']), $res['status']);
+            $base['error'] = self::errorMessage((int) $res['status'], is_array($json) ? $json : null, (string) $res['body']);
+            $base['fatal'] = true;
+            return $base;
         }
         if (!is_array($json)) {
-            throw new AiException('模型返回的不是 JSON：' . mb_substr($res['body'], 0, 200), $res['status']);
+            $base['error'] = '模型返回的不是 JSON：' . mb_substr((string) $res['body'], 0, 200);
+            $base['fatal'] = true;
+            return $base;
         }
 
-        $text = self::parseText($protocol, $json);
-        if ($text === '') {
-            throw new AiException(self::emptyMessage($protocol, $json, $res['body']), $res['status']);
+        $base['text'] = self::parseText($protocol, $json);
+        $base['usage'] = self::parseUsage($json);
+        $base['model'] = (string) ($json['model'] ?? $channel['model'] ?? '');
+        $base['finish_reason'] = self::finishReason($protocol, $json);
+        $base['truncated'] = self::isTruncated($protocol, $json);
+        $base['reasoning'] = self::reasoningText($protocol, $json);
+        if ($base['text'] === '') {
+            $base['error'] = self::emptyMessage($protocol, $json, (string) $res['body']);
         }
-
-        return [
-            'text' => $text,
-            'usage' => self::parseUsage($json),
-            'duration_ms' => $res['duration_ms'],
-            'model' => (string) ($json['model'] ?? $channel['model'] ?? ''),
-            'finish_reason' => self::finishReason($protocol, $json),
-            'truncated' => self::isTruncated($protocol, $json),
-        ];
+        return $base;
     }
 
     /** 从接口拉可用模型列表。 */
@@ -191,10 +304,17 @@ final class AiClient
         $topP = array_key_exists('top_p', $options)
             ? $options['top_p']
             : (float) ($channel['top_p'] ?? 1.0);
-        $thinking = !empty($channel['thinking']);
-        $effort = (string) ($channel['thinking_effort'] ?? 'medium');
+        // $options['thinking'] 可以临时覆盖通道的深度思考开关（自动重试时会用到）
+        $thinking = array_key_exists('thinking', $options) && $options['thinking'] !== null
+            ? (bool) $options['thinking']
+            : !empty($channel['thinking']);
+        $effort = (string) ($options['thinking_effort'] ?? ($channel['thinking_effort'] ?? 'medium'));
         if (!isset(self::THINKING_BUDGET[$effort])) {
             $effort = 'medium';
+        }
+        // 开着深度思考时，Max Tokens 至少要够「思考 + 作答」，否则模型只回思考内容就被截断
+        if ($maxTokens > 0 && $thinking) {
+            $maxTokens = max($maxTokens, self::THINKING_BUDGET[$effort] + 1024);
         }
 
         if ($protocol === 'anthropic') {
@@ -233,6 +353,9 @@ final class AiClient
             $maxOut = (int) ($channel['max_output_tokens'] ?? 0);
             if ($maxOut <= 0) {
                 $maxOut = $maxTokens;
+            }
+            if ($maxOut > 0 && $thinking) {
+                $maxOut = max($maxOut, self::THINKING_BUDGET[$effort] + 1024);
             }
             if ($maxOut > 0) {
                 $body['max_output_tokens'] = $maxOut;
@@ -345,6 +468,68 @@ final class AiClient
             }
         }
         return null;
+    }
+
+    /**
+     * 模型回的思考内容：有的服务叫 reasoning_content，有的叫 reasoning / thinking。
+     * 深度思考模型被截断时正文是空的，只有这里有东西。
+     */
+    public static function reasoningText(string $protocol, array $json): string
+    {
+        if ($protocol === 'anthropic') {
+            $out = '';
+            foreach ((array) ($json['content'] ?? []) as $block) {
+                if (is_array($block) && (string) ($block['type'] ?? '') === 'thinking') {
+                    $out .= (string) ($block['thinking'] ?? $block['text'] ?? '');
+                }
+            }
+            return trim($out);
+        }
+
+        if ($protocol === 'responses') {
+            $out = '';
+            foreach ((array) ($json['output'] ?? []) as $item) {
+                if (!is_array($item) || (string) ($item['type'] ?? '') !== 'reasoning') {
+                    continue;
+                }
+                foreach (['content', 'summary'] as $listKey) {
+                    foreach ((array) ($item[$listKey] ?? []) as $part) {
+                        if (is_string($part)) {
+                            $out .= $part;
+                        } elseif (is_array($part)) {
+                            $out .= (string) ($part['text'] ?? '');
+                        }
+                    }
+                }
+            }
+            return trim($out);
+        }
+
+        $choice = self::firstChoice($json);
+        if (!is_array($choice)) {
+            return '';
+        }
+        $message = is_array($choice['message'] ?? null) ? $choice['message'] : [];
+        foreach (['reasoning_content', 'reasoning', 'thinking'] as $key) {
+            $value = $message[$key] ?? null;
+            if (is_string($value) && trim($value) !== '') {
+                return trim($value);
+            }
+            if (is_array($value)) {
+                $out = '';
+                foreach ($value as $part) {
+                    if (is_string($part)) {
+                        $out .= $part;
+                    } elseif (is_array($part)) {
+                        $out .= (string) ($part['text'] ?? '');
+                    }
+                }
+                if (trim($out) !== '') {
+                    return trim($out);
+                }
+            }
+        }
+        return '';
     }
 
     /** 内容为空时把原因说清楚：截断、安全策略、只有思考内容，还是结构对不上。 */

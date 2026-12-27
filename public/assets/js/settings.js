@@ -21,11 +21,13 @@
       displayCard(),
       themeCard(),
       passwordCard(),
+      wechatCard(),
       member ? null : backupCard(),
       aboutCard()
     ));
     if (!member && App.aiSettings) page.appendChild(App.aiSettings.build());
     if (!member && App.notifySettings) page.appendChild(App.notifySettings.build());
+    if (!member && App.holidaySettings) page.appendChild(App.holidaySettings.build());
     if (App.alertsSettings) page.appendChild(App.alertsSettings.build());
     if (!member && App.icalSettings) page.appendChild(App.icalSettings.build());
     if (!member && App.openApiSettings) page.appendChild(App.openApiSettings.build());
@@ -36,6 +38,7 @@
     var member = isMember();
     if (!member && App.aiSettings) App.aiSettings.refresh();
     if (!member && App.notifySettings) App.notifySettings.refresh();
+    if (!member && App.holidaySettings) App.holidaySettings.refresh();
     if (App.alertsSettings) App.alertsSettings.refresh();
     if (!member && App.icalSettings) App.icalSettings.refresh();
     if (!member && App.openApiSettings) App.openApiSettings.refresh();
@@ -169,6 +172,63 @@
     return card('修改密码', form);
   }
 
+  function wechatCard() {
+    var status = el('div', { class: 'muted', text: '正在读取绑定情况…' });
+    var actions = el('div', { class: 'field-row' });
+
+    function paint(res) {
+      App.clear(actions);
+      if (!res.enabled) {
+        status.textContent = '还没有配置微信扫码登录：需要在服务器的 .env 里填写 WECHAT_APPID 和 WECHAT_SECRET（微信开放平台网站应用）。';
+        return;
+      }
+      if (res.bound) {
+        status.textContent = '已绑定微信' + (res.nickname ? '「' + res.nickname + '」' : '')
+          + (res.bound_at ? '（' + res.bound_at + '）' : '');
+        actions.appendChild(el('button', { type: 'button', class: 'btn btn-sm', text: '解绑', onClick: unbind }));
+      } else {
+        status.textContent = '还没有绑定微信。';
+        actions.appendChild(el('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '扫码绑定', onClick: startBind }));
+      }
+    }
+
+    async function refresh() {
+      try {
+        paint(await App.api('GET', '/api/wechat/binding'));
+      } catch (err) {
+        status.textContent = err.message || '读取绑定情况失败';
+      }
+    }
+
+    function startBind() {
+      App.api('GET', '/api/wechat/qr?mode=bind').then(function (res) {
+        if (res && res.url) window.location.href = res.url;
+      }).catch(function (err) {
+        App.toast(err.message || '拿不到扫码地址', 'error');
+      });
+    }
+
+    async function unbind() {
+      var ok = await App.confirm('解绑后就不能再用微信扫码登录这个账号了，确定吗？');
+      if (!ok) return;
+      try {
+        await App.api('DELETE', '/api/wechat/binding');
+        App.toast('已解绑微信');
+        refresh();
+      } catch (err) {
+        App.toast(err.message || '解绑失败', 'error');
+      }
+    }
+
+    refresh();
+
+    return card('微信扫码登录', el('div', { class: 'form' },
+      status,
+      actions,
+      el('div', { class: 'field-hint', text: '绑定后可以直接用微信扫码登录。一个账号只能绑一个微信，一个微信也只能绑一个账号。' })
+    ));
+  }
+
   function backupCard() {
     var fileInput = el('input', { type: 'file', accept: '.json,application/json', hidden: true });
     var status = el('div', { class: 'muted', text: '导出的是全部账号、规则、排期、勾选和便签，不含密码。' });
@@ -194,7 +254,7 @@
   function aboutCard() {
     var body = el('div', { class: 'form' },
       kv('系统', '排期本 · 多账号定时发布管理'),
-      kv('版本', 'V1.6.1'),
+      kv('版本', 'V1.7.2'),
       kv('时间', '北京时间（Asia/Shanghai）'),
       kv('自动刷新', '每 15 秒同步一次当前页面'),
       el('div', { class: 'field-hint', text: '排期只是提醒和记录，系统不会替你登录任何平台，也不会自动发布内容。' })

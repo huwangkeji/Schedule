@@ -15,6 +15,7 @@
     data: null,
     accounts: null,
     tags: null,
+    trendMode: 'data',
     reportFrom: null,
     reportTo: null,
     reportAccountId: 0,
@@ -59,11 +60,32 @@
     );
   }
 
-  function tile(label, value, note) {
-    return el('div', { class: 'dash-tile' },
+  function tile(label, value, note, tone) {
+    return el('div', { class: 'dash-tile' + (tone ? ' is-' + tone : '') },
       el('div', { class: 'dash-tile-label', text: label }),
       el('div', { class: 'dash-tile-value', text: value }),
       note ? el('div', { class: 'dash-tile-note', text: note }) : null
+    );
+  }
+
+  /** 数值好坏的配色：>=90 好，>=60 一般，其余要留意。 */
+  function toneOf(value) {
+    var n = num(value);
+    if (n === null) return '';
+    if (n >= 90) return 'good';
+    if (n >= 60) return 'warn';
+    return 'bad';
+  }
+
+  function meterCell(value) {
+    var n = num(value);
+    var width = n === null ? 0 : Math.max(0, Math.min(100, n));
+    var tone = toneOf(value);
+    return el('div', { class: 'dash-meter-cell' },
+      el('div', { class: 'dash-meter' + (tone ? ' is-' + tone : '') },
+        el('div', { class: 'dash-meter-bar', style: 'width:' + width + '%' })
+      ),
+      el('span', { class: 'dash-meter-text', text: pct(value) })
     );
   }
 
@@ -202,13 +224,15 @@
 
   function summaryCard() {
     var sm = state.data.summary || {};
+    var missed = Number(sm.missed || 0);
     var tiles = el('div', { class: 'dash-tiles' },
       tile('计划条数', String(sm.total || 0), (sm.planned_days || 0) + ' 天有排期'),
-      tile('已发', String(sm.done || 0), '完成率 ' + pct(sm.rate)),
-      tile('漏发', String(sm.missed || 0), '到点没勾的'),
-      tile('准时率', pct(sm.on_time_rate), '按实际发布时间算'),
+      tile('已发', String(sm.done || 0), '完成率 ' + pct(sm.rate), toneOf(sm.rate)),
+      tile('漏发', String(missed), '到点没勾的', missed > 0 ? 'bad' : 'good'),
+      tile('准时率', pct(sm.on_time_rate), '按实际发布时间算', toneOf(sm.on_time_rate)),
       tile('平均迟到', sm.avg_delay_minutes === null || sm.avg_delay_minutes === undefined ? '—' : sm.avg_delay_minutes + ' 分钟', '只算迟到的'),
-      tile('休息日', String(sm.rest_days || 0), '不计入完成率')
+      tile('休息日', String(sm.rest_days || 0), '不计入完成率'),
+      sm.holiday_days ? tile('法定节假日', String(sm.holiday_days), '不计入漏发与完成率') : null
     );
     return card('总览', null, tiles);
   }
@@ -227,36 +251,202 @@
     return node;
   }
 
-  function seriesPath(points, xOf, yOf, key) {
+  function num(value) {
+    if (value === null || value === undefined || value === '') return null;
+    var n = Number(String(value).replace('%', ''));
+    return isNaN(n) ? null : n;
+  }
+
+  function pctText(value) {
+    var n = num(value);
+    if (n === null) return '—';
+    return (Math.round(n * 10) / 10) + '%';
+  }
+
+  /** 纵轴范围：数据都挤在高分区时放大区间，别让折线贴着顶看不出起伏。 */
+  function yDomain(values) {
+    var lo = 100;
+    var hi = 0;
+    var any = false;
+    values.forEach(function (v) {
+      if (v === null) return;
+      any = true;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    });
+    if (!any) return { min: 0, max: 100, ticks: [0, 50, 100] };
+
+    var min = 0;
+    if (lo >= 30) {
+      min = Math.max(0, Math.min(90, Math.floor((lo - 10) / 10) * 10));
+    }
+    var max = 100;
+    if (hi <= 70) {
+      max = Math.min(100, Math.ceil((hi + 10) / 10) * 10);
+    }
+    if (max - min < 20) {
+      max = Math.min(100, min + 20);
+      min = Math.max(0, max - 20);
+    }
+    var mid = Math.round((min + max) / 2);
+    return { min: min, max: max, ticks: [min, mid, max] };
+  }
+
+  /** 一条折线：遇到没有数据的点就断开。 */
+  function pathFor(list, xOf, yOf, key) {
     var d = '';
     var open = false;
-    points.forEach(function (p, i) {
-      var v = p[key];
-      if (v === null || v === undefined) {
+    list.forEach(function (p, i) {
+      var v = num(p[key]);
+      if (v === null) {
         open = false;
         return;
       }
-      d += (open ? 'L' : 'M') + xOf(i).toFixed(1) + ' ' + yOf(Number(v)).toFixed(1) + ' ';
+      d += (open ? 'L' : 'M') + xOf(i).toFixed(1) + ' ' + yOf(v).toFixed(1) + ' ';
       open = true;
     });
     return d.trim();
   }
 
-  function trendChart(points) {
+  /** 断开的两个点之间补一段虚线：没排期的日子不再让折线「掉下去」。 */
+  function gapPathFor(list, xOf, yOf, key) {
+    var d = '';
+    var prevIndex = -1;
+    var prevValue = null;
+    list.forEach(function (p, i) {
+      var v = num(p[key]);
+      if (v === null) return;
+      if (prevIndex >= 0 && prevIndex !== i - 1) {
+        d += 'M' + xOf(prevIndex).toFixed(1) + ' ' + yOf(prevValue).toFixed(1)
+          + ' L' + xOf(i).toFixed(1) + ' ' + yOf(v).toFixed(1) + ' ';
+      }
+      prevIndex = i;
+      prevValue = v;
+    });
+    return d.trim();
+  }
+
+  /** 每天的计划条数与已发条数：折线看不出的「量」在这里看。 */
+  function volumeChart(list) {
     var W = 960;
-    var H = 230;
-    var padL = 36;
-    var padR = 14;
-    var padT = 14;
+    var H = 132;
+    var padL = 44;
+    var padR = 18;
+    var padT = 16;
     var padB = 26;
-    var n = points.length || 1;
+    var n = list.length || 1;
+    var max = 0;
+    list.forEach(function (p) {
+      max = Math.max(max, Number(p.total || 0));
+    });
+    if (max <= 0) max = 1;
 
     function xOf(i) {
       return padL + (n <= 1 ? 0 : (W - padL - padR) * i / (n - 1));
     }
     function yOf(v) {
-      var clamped = Math.max(0, Math.min(100, v));
-      return padT + (H - padT - padB) * (1 - clamped / 100);
+      return padT + (H - padT - padB) * (1 - v / max);
+    }
+
+    var root = svg('svg', {
+      viewBox: '0 0 ' + W + ' ' + H,
+      class: 'dash-chart is-volume',
+      role: 'img',
+      'aria-label': '每天的计划条数与已发条数'
+    });
+
+    [0, max].forEach(function (v) {
+      root.appendChild(svg('line', { x1: padL, x2: W - padR, y1: yOf(v), y2: yOf(v), class: 'dash-grid' }));
+      var label = svg('text', { x: padL - 6, y: yOf(v) + 4, class: 'dash-axis', 'text-anchor': 'end' });
+      label.textContent = String(v);
+      root.appendChild(label);
+    });
+
+    var slot = (W - padL - padR) / Math.max(1, n);
+    var barW = Math.max(3, Math.min(18, slot * 0.55));
+    var showLabels = n <= 14;
+
+    list.forEach(function (p, i) {
+      var total = Number(p.total || 0);
+      if (total <= 0) return;
+      var done = Number(p.done || 0);
+      var cx = xOf(i) - barW / 2;
+      var planned = svg('rect', {
+        x: cx.toFixed(1),
+        y: yOf(total).toFixed(1),
+        width: barW.toFixed(1),
+        height: Math.max(1, yOf(0) - yOf(total)).toFixed(1),
+        rx: 2,
+        class: 'dash-bar is-planned'
+      });
+      var title = svg('title');
+      title.textContent = p.date + '：计划 ' + total + ' 条，已发 ' + done + ' 条';
+      planned.appendChild(title);
+      root.appendChild(planned);
+
+      if (done > 0) {
+        root.appendChild(svg('rect', {
+          x: cx.toFixed(1),
+          y: yOf(done).toFixed(1),
+          width: barW.toFixed(1),
+          height: Math.max(1, yOf(0) - yOf(done)).toFixed(1),
+          rx: 2,
+          class: 'dash-bar is-done'
+        }));
+      }
+
+      if (showLabels) {
+        var t = svg('text', { x: xOf(i), y: yOf(total) - 5, class: 'dash-axis is-count', 'text-anchor': 'middle' });
+        t.textContent = String(total);
+        root.appendChild(t);
+      }
+    });
+
+    var step = n <= 12 ? 1 : Math.ceil(n / 8);
+    list.forEach(function (p, i) {
+      if (i % step !== 0 && i !== n - 1) return;
+      var t = svg('text', {
+        x: xOf(i),
+        y: H - 8,
+        class: 'dash-axis',
+        'text-anchor': i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle')
+      });
+      t.textContent = String(p.date).slice(5);
+      root.appendChild(t);
+    });
+
+    return root;
+  }
+
+  function trendChart(points, mode) {
+    var W = 960;
+    var H = 268;
+    var padL = 44;
+    var padR = 18;
+    var padT = 22;
+    var padB = 34;
+
+    // 「只看有排期的日子」：把空白日子直接拿掉，折线铺满整张图；
+    // 「看全部日期」：保留空白，用虚线把断开的地方接起来，并标出休息日与节假日。
+    var list = mode === 'all'
+      ? points.slice()
+      : points.filter(function (p) { return p.has_data && !p.holiday; });
+    var n = list.length || 1;
+
+    var values = [];
+    list.forEach(function (p) {
+      values.push(num(p.rate));
+      values.push(num(p.on_time_rate));
+    });
+    var domain = yDomain(values);
+
+    function xOf(i) {
+      return padL + (n <= 1 ? 0 : (W - padL - padR) * i / (n - 1));
+    }
+    function yOf(v) {
+      var span = domain.max - domain.min || 1;
+      var clamped = Math.max(domain.min, Math.min(domain.max, v));
+      return padT + (H - padT - padB) * (1 - (clamped - domain.min) / span);
     }
 
     var root = svg('svg', {
@@ -266,51 +456,178 @@
       'aria-label': '完成率与准时率趋势'
     });
 
-    [0, 50, 100].forEach(function (v) {
+    // 休息日 / 法定节假日的底色：只在「看全部日期」时画
+    if (mode === 'all') {
+      var bandW = Math.max(2, (W - padL - padR) / Math.max(1, n));
+      list.forEach(function (p, i) {
+        if (!p.holiday && !p.rest) return;
+        root.appendChild(svg('rect', {
+          x: (xOf(i) - bandW / 2).toFixed(1),
+          y: padT,
+          width: bandW.toFixed(1),
+          height: H - padT - padB,
+          class: 'dash-band' + (p.holiday ? ' is-holiday' : ' is-rest')
+        }));
+      });
+    }
+
+    domain.ticks.forEach(function (v) {
       root.appendChild(svg('line', { x1: padL, x2: W - padR, y1: yOf(v), y2: yOf(v), class: 'dash-grid' }));
       var label = svg('text', { x: padL - 6, y: yOf(v) + 4, class: 'dash-axis', 'text-anchor': 'end' });
       label.textContent = v + '%';
       root.appendChild(label);
     });
 
-    var ratePath = seriesPath(points, xOf, yOf, 'rate');
-    var onTimePath = seriesPath(points, xOf, yOf, 'on_time_rate');
+    var rateGap = mode === 'all' ? gapPathFor(list, xOf, yOf, 'rate') : '';
+    if (rateGap) root.appendChild(svg('path', { d: rateGap, class: 'dash-line is-gap' }));
+
+    var ratePath = pathFor(list, xOf, yOf, 'rate');
+    var onTimePath = pathFor(list, xOf, yOf, 'on_time_rate');
     if (ratePath) root.appendChild(svg('path', { d: ratePath, class: 'dash-line is-rate' }));
     if (onTimePath) root.appendChild(svg('path', { d: onTimePath, class: 'dash-line is-ontime' }));
 
-    points.forEach(function (p, i) {
-      if (p.rate !== null && p.rate !== undefined) {
-        var dot = svg('circle', { cx: xOf(i), cy: yOf(Number(p.rate)), r: 2.6, class: 'dash-dot is-rate' });
+    var showLabels = n <= 14;
+
+    list.forEach(function (p, i) {
+      var rate = num(p.rate);
+      var onTime = num(p.on_time_rate);
+      var x = xOf(i);
+
+      if (rate !== null) {
+        var dot = svg('circle', { cx: x.toFixed(1), cy: yOf(rate).toFixed(1), r: 3.4, class: 'dash-dot is-rate' });
         var title = svg('title');
-        title.textContent = p.date + '：计划 ' + p.total + ' 条，已发 ' + p.done + ' 条，完成率 ' + pct(p.rate) +
-          (p.on_time_rate === null || p.on_time_rate === undefined ? '' : '，准时率 ' + pct(p.on_time_rate));
+        title.textContent = p.date + '：计划 ' + p.total + ' 条，已发 ' + p.done + ' 条，完成率 ' + pctText(p.rate) +
+          (onTime === null ? '' : '，准时率 ' + pctText(p.on_time_rate));
         dot.appendChild(title);
         root.appendChild(dot);
+        if (showLabels) {
+          var up = svg('text', { x: x.toFixed(1), y: (yOf(rate) - 9).toFixed(1), class: 'dash-label is-rate', 'text-anchor': 'middle' });
+          up.textContent = pctText(p.rate);
+          root.appendChild(up);
+        }
+      }
+
+      if (onTime !== null) {
+        // 空心点画在实心点上面：两条线数值一样时也看得见
+        var dot2 = svg('circle', { cx: x.toFixed(1), cy: yOf(onTime).toFixed(1), r: 3.4, class: 'dash-dot is-ontime' });
+        var title2 = svg('title');
+        title2.textContent = p.date + '：准时率 ' + pctText(p.on_time_rate) + '（按实际发布时间算）';
+        dot2.appendChild(title2);
+        root.appendChild(dot2);
+        if (showLabels) {
+          var down = svg('text', { x: x.toFixed(1), y: (yOf(onTime) + 17).toFixed(1), class: 'dash-label is-ontime', 'text-anchor': 'middle' });
+          down.textContent = pctText(p.on_time_rate);
+          root.appendChild(down);
+        }
       }
     });
 
-    [0, Math.floor((n - 1) / 2), n - 1].forEach(function (i) {
-      if (i < 0 || i >= n) return;
-      var t = svg('text', { x: xOf(i), y: H - 8, class: 'dash-axis', 'text-anchor': i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle') });
-      t.textContent = points[i].date.slice(5);
+    var step = n <= 12 ? 1 : Math.ceil(n / 8);
+    list.forEach(function (p, i) {
+      if (i % step !== 0 && i !== n - 1) return;
+      var t = svg('text', {
+        x: xOf(i).toFixed(1),
+        y: H - 10,
+        class: 'dash-axis',
+        'text-anchor': i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle')
+      });
+      t.textContent = String(p.date).slice(5);
       root.appendChild(t);
+      if (p.holiday) {
+        var mark = svg('text', { x: xOf(i).toFixed(1), y: H - 1, class: 'dash-axis is-holiday', 'text-anchor': 'middle' });
+        mark.textContent = p.holiday_name ? String(p.holiday_name).slice(0, 4) : '节假日';
+        root.appendChild(mark);
+      }
     });
 
     return root;
   }
 
+  /** 趋势图上方的一排小统计：最高、最低、平均，一眼看出这段时间的成色。 */
+  function trendChips(points) {
+    var rates = [];
+    var onTimes = [];
+    var days = 0;
+    points.forEach(function (p) {
+      if (p.holiday) return;
+      var r = num(p.rate);
+      if (r !== null) {
+        rates.push(r);
+        days++;
+      }
+      var o = num(p.on_time_rate);
+      if (o !== null) onTimes.push(o);
+    });
+    if (!rates.length) return null;
+
+    function avg(list) {
+      if (!list.length) return null;
+      var sum = list.reduce(function (a, b) { return a + b; }, 0);
+      return sum / list.length;
+    }
+
+    var chips = [
+      { label: '有排期', value: days + ' 天' },
+      { label: '平均完成率', value: pctText(avg(rates)) },
+      { label: '最高 / 最低', value: pctText(Math.max.apply(null, rates)) + ' / ' + pctText(Math.min.apply(null, rates)) },
+      { label: '平均准时率', value: onTimes.length ? pctText(avg(onTimes)) : '—' }
+    ];
+    var box = el('div', { class: 'dash-chips' });
+    chips.forEach(function (chip) {
+      box.appendChild(el('div', { class: 'dash-chip' },
+        el('span', { class: 'dash-chip-label', text: chip.label }),
+        el('span', { class: 'dash-chip-value', text: chip.value })
+      ));
+    });
+    return box;
+  }
+
   function trendCard() {
     var points = state.data.trend || [];
     var hasAny = points.some(function (p) { return p.has_data; });
+    var mode = state.trendMode === 'all' ? 'all' : 'data';
+    var list = mode === 'all'
+      ? points
+      : points.filter(function (p) { return p.has_data && !p.holiday; });
+
     var legend = el('div', { class: 'dash-legend' },
       el('span', { class: 'dash-legend-item' }, el('span', { class: 'swatch is-rate' }), '完成率'),
-      el('span', { class: 'dash-legend-item' }, el('span', { class: 'swatch is-ontime' }), '准时率')
+      el('span', { class: 'dash-legend-item' }, el('span', { class: 'swatch is-ontime' }), '准时率'),
+      mode === 'all'
+        ? el('span', { class: 'dash-legend-item' }, el('span', { class: 'swatch is-gap' }), '中间没排期')
+        : null,
+      mode === 'all'
+        ? el('span', { class: 'dash-legend-item' }, el('span', { class: 'swatch is-band-holiday' }), '法定节假日')
+        : null
     );
+
+    var toggle = el('div', { class: 'dash-seg' },
+      el('button', {
+        type: 'button',
+        class: 'dash-seg-btn' + (mode === 'data' ? ' is-active' : ''),
+        text: '只看有排期的日子',
+        onClick: function () { state.trendMode = 'data'; renderBody(); }
+      }),
+      el('button', {
+        type: 'button',
+        class: 'dash-seg-btn' + (mode === 'all' ? ' is-active' : ''),
+        text: '看全部日期',
+        onClick: function () { state.trendMode = 'all'; renderBody(); }
+      })
+    );
+
     var body = el('div', { class: 'dash-trend' },
-      legend,
-      hasAny ? trendChart(points) : el('div', { class: 'muted', text: '这个时间段还没有排期数据。' })
+      el('div', { class: 'dash-trend-tools' }, legend, toggle),
+      trendChips(points),
+      hasAny
+        ? el('div', { class: 'dash-chart-wrap' },
+            trendChart(points, mode),
+            el('div', { class: 'dash-chart-caption', text: '每天的计划条数与已发条数' }),
+            volumeChart(list)
+          )
+        : el('div', { class: 'muted', text: '这个时间段还没有排期数据。' })
     );
-    return card('趋势', el('span', { class: 'muted', text: '没排期的日子会断开' }), body);
+    return card('趋势', el('span', { class: 'muted', text: mode === 'all' ? '虚线是中间没排期的日子' : '空白日子已收起，点右侧可以看全部日期' }), body);
   }
 
   // ------------------------------------------------------------ 账号对比
@@ -338,9 +655,9 @@
           el('td', { text: r.platform_name || '—' }),
           el('td', { class: 'is-num', text: String(r.total) }),
           el('td', { class: 'is-num', text: String(r.done) }),
-          el('td', { class: 'is-num', text: String(r.missed) }),
-          el('td', { class: 'is-num', text: pct(r.rate) }),
-          el('td', { class: 'is-num', text: pct(r.on_time_rate) }),
+          el('td', { class: 'is-num' + (Number(r.missed) > 0 ? ' is-missed' : ''), text: String(r.missed) }),
+          el('td', { class: 'is-num is-meter' }, meterCell(r.rate)),
+          el('td', { class: 'is-num is-meter' }, meterCell(r.on_time_rate)),
           el('td', { class: 'is-num', text: r.streak_missed ? r.streak_missed + ' 天' : '—' })
         );
       }))

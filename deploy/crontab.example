@@ -17,6 +17,9 @@
 #   # 每 5 分钟重试一次失败的 Webhook 投递（V1.6）
 #   */5 * * * * cd /var/www/paiqiben && /usr/bin/php bin/webhooks.php >> storage/logs/webhooks.log 2>&1
 #
+#   # 每分钟跑一次内容库的 AI 分析队列（V1.7.1）；页面开着时系统也会顺手驱动，不配也能用
+#   * * * * * cd /var/www/paiqiben && /usr/bin/php bin/analyze.php >> storage/logs/analyze.log 2>&1
+#
 #   # 每天 03:30 导出一次备份，落在 storage/backups/
 #   30 3 * * * cd /var/www/paiqiben && /usr/bin/php bin/backup.php >> storage/logs/cron.log 2>&1
 #
@@ -33,6 +36,9 @@
 #
 #   schtasks /Create /SC MINUTE /MO 5 /TN "排期本-Webhook重试" ^
 #     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\webhooks.php\""
+#
+#   schtasks /Create /SC MINUTE /MO 1 /TN "排期本-内容分析" ^
+#     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\analyze.php\""
 #
 #   schtasks /Create /SC DAILY /TN "排期本-导出备份" /ST 03:30 ^
 #     /TR "\"D:\phpstudy_pro\Extensions\php\php8.1.2nts\php.exe\" \"D:\paiqiben\bin\backup.php\""

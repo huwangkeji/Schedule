@@ -15,6 +15,7 @@ use App\Controllers\BackupController;
 use App\Controllers\CalendarController;
 use App\Controllers\ContentController;
 use App\Controllers\DashboardController;
+use App\Controllers\HolidayController;
 use App\Controllers\IcalController;
 use App\Controllers\MemoryController;
 use App\Controllers\NoteController;
@@ -28,6 +29,7 @@ use App\Controllers\RuleBatchController;
 use App\Controllers\SessionController;
 use App\Controllers\TagController;
 use App\Controllers\UserController;
+use App\Controllers\WechatController;
 use App\Core\Acl;
 use App\Core\ApiException;
 use App\Core\Auth;
@@ -65,6 +67,22 @@ if (preg_match('#^/ical/([A-Za-z0-9]+)$#', $path, $icalMatch) === 1) {
         header('Content-Type: application/json; charset=utf-8');
         respond(500, ['error' => ['code' => 'server_error', 'message' => '服务器内部错误，请稍后再试']]);
     }
+}
+
+// ---- 微信扫码登录回调：微信把用户跳回这里，换完身份直接跳回首页（不走 JSON）----
+if ($path === '/api/wechat/callback') {
+    try {
+        if ($method !== 'GET') {
+            throw new ApiException(405, 'method_not_allowed', '微信回调只支持 GET');
+        }
+        Auth::startSession();
+        (new WechatController())->callback($request);
+    } catch (Throwable $e) {
+        // 回调出错也不能把人丢在空白页：带着原因跳回登录页
+        $message = $e instanceof ApiException ? $e->getMessage() : '微信登录失败，请稍后再试';
+        WechatController::bounce($message);
+    }
+    exit;
 }
 
 // ---- 开放接口 v1：API Key 鉴权，不走会话、CSRF 和成员权限 ----
@@ -140,8 +158,17 @@ try {
     $router->get('/api/session', static fn (Request $r, array $a) => $session->state($r));
     $router->post('/api/session', static fn (Request $r, array $a) => $session->login($r));
     $router->delete('/api/session', static fn (Request $r, array $a) => $session->logout());
+    $router->post('/api/session/heartbeat', static fn (Request $r, array $a) => $session->heartbeat());
+    $router->post('/api/session/beacon-logout', static fn (Request $r, array $a) => $session->beaconLogout($r));
     $router->patch('/api/password', static fn (Request $r, array $a) => $session->changePassword($r));
     $router->patch('/api/preferences', static fn (Request $r, array $a) => $session->savePreferences($r));
+
+    // ---- 微信扫码登录：取码地址、绑定、解绑（回调在文件开头单独分流）----
+    $wechat = new WechatController();
+    $router->get('/api/wechat/qr', static fn (Request $r, array $a) => $wechat->qr($r));
+    $router->post('/api/wechat/bind', static fn (Request $r, array $a) => $wechat->bind($r));
+    $router->get('/api/wechat/binding', static fn (Request $r, array $a) => $wechat->status());
+    $router->delete('/api/wechat/binding', static fn (Request $r, array $a) => $wechat->unbind());
 
     $router->get('/api/day', static fn (Request $r, array $a) => $plans->day($r));
     $router->get('/api/week', static fn (Request $r, array $a) => $plans->week($r));
@@ -185,17 +212,37 @@ $router->post('/api/accounts/{id}/pause', static fn (Request $r, array $a) => $a
     $router->post('/api/calendar', static fn (Request $r, array $a) => (new CalendarController())->save($r));
     $router->delete('/api/calendar/{id}', static fn (Request $r, array $a) => (new CalendarController())->remove($r, $a));
 
+    // ---- 日期算法：法定节假日库 + 四个开关（AI 获取直接写进特殊日历）----
+    $router->get('/api/holidays', static fn (Request $r, array $a) => (new HolidayController())->state($r));
+    $router->patch('/api/holidays/settings', static fn (Request $r, array $a) => (new HolidayController())->saveSettings($r));
+    $router->post('/api/holidays', static fn (Request $r, array $a) => (new HolidayController())->add($r));
+    $router->post('/api/holidays/ai', static fn (Request $r, array $a) => (new HolidayController())->fetch($r));
+    $router->delete('/api/holidays/{id}', static fn (Request $r, array $a) => (new HolidayController())->remove($r, $a));
+
     // ---- 排期格内容槽 + 内容库（内容与勾选解耦，不碰排期版本号） ----
     $router->patch('/api/slots/{id}/content', static fn (Request $r, array $a) => (new ContentController())->slotContent($r, $a));
     $router->delete('/api/slots/{id}/content', static fn (Request $r, array $a) => (new ContentController())->clearSlot($r, $a));
     $router->post('/api/slots/{id}/content/reuse', static fn (Request $r, array $a) => (new ContentController())->reuseSlot($r, $a));
     $router->get('/api/contents', static fn (Request $r, array $a) => (new ContentController())->listLibrary($r));
     $router->post('/api/contents', static fn (Request $r, array $a) => (new ContentController())->createLibrary($r));
+    $router->post('/api/contents/batch', static fn (Request $r, array $a) => (new ContentController())->batch($r));
     $router->patch('/api/contents/{id}', static fn (Request $r, array $a) => (new ContentController())->updateLibrary($r, $a));
     $router->delete('/api/contents/{id}', static fn (Request $r, array $a) => (new ContentController())->deleteLibrary($r, $a));
 
+    // ---- 内容库批量导入：模板下载 + 导入（Excel / Markdown / JSON / CSV）----
+    $router->get('/api/contents/import/template', static fn (Request $r, array $a) => (new ContentController())->importTemplate($r));
+    $router->post('/api/contents/import', static fn (Request $r, array $a) => (new ContentController())->import($r));
+
+    // ---- 内容库：已发标记 + AI 分析（排队在后台一次一条，结果跟着内容存）----
+    $router->get('/api/contents/analysis/queue', static fn (Request $r, array $a) => (new ContentController())->analysisQueue($r));
+    $router->post('/api/contents/analysis/pump', static fn (Request $r, array $a) => (new ContentController())->pumpAnalysis($r));
+    $router->post('/api/contents/{id}/published', static fn (Request $r, array $a) => (new ContentController())->setPublished($r, $a));
+    $router->post('/api/contents/{id}/analysis', static fn (Request $r, array $a) => (new ContentController())->requestAnalysis($r, $a));
+    $router->get('/api/contents/{id}/analysis', static fn (Request $r, array $a) => (new ContentController())->showAnalysis($r, $a));
+
     $router->get('/api/notes', static fn (Request $r, array $a) => $notes->list());
     $router->post('/api/notes', static fn (Request $r, array $a) => $notes->create($r));
+    $router->post('/api/notes/batch', static fn (Request $r, array $a) => $notes->batch($r));
     $router->patch('/api/notes/{id}', static fn (Request $r, array $a) => $notes->update($r, $a));
     $router->delete('/api/notes/{id}', static fn (Request $r, array $a) => $notes->delete($r, $a));
 
@@ -285,7 +332,13 @@ $router->post('/api/accounts/{id}/pause', static fn (Request $r, array $a) => $a
 
     [$handler, $args] = $router->match($method, $path);
 
-    $publicRoutes = ['GET /api/session', 'POST /api/session'];
+    $publicRoutes = [
+        'GET /api/session',
+        'POST /api/session',
+        'POST /api/session/beacon-logout',
+        'GET /api/wechat/qr',
+        'POST /api/wechat/bind',
+    ];
     if (!in_array($method . ' ' . $path, $publicRoutes, true)) {
         Auth::requireUser();
         // 权限在接口层硬拦截：普通成员绕开前端直接调管理接口同样是 403

@@ -182,10 +182,14 @@ final class MemoryService
         $done7 = 0;
         $plannedDays = 0;
         $restDays = 0;
+        $holidayDays = 0;
         $streak = 0;
         $streakOpen = true;
         $lastFull = null;
         $from7 = Clock::addDays($to, -6);
+        // 法定节假日（开关打开）：这些天不进完成率、不算漏发
+        $skipMissed = HolidayService::policy('skip_missed');
+        $holidays = $skipMissed ? HolidayService::datesBetween($from, $to) : [];
 
         for ($i = 0; $i < $days; $i++) {
             $date = Clock::addDays($from, $i);
@@ -193,8 +197,11 @@ final class MemoryService
             $dayTotal = $info === null ? 0 : $info['total'];
             $dayDone = $info === null ? 0 : $info['done'];
             $rest = $info !== null && $info['rest'];
+            $isHoliday = isset($holidays[$date]);
 
-            if ($rest) {
+            if ($isHoliday) {
+                $holidayDays++;
+            } elseif ($rest) {
                 $restDays++;
             } elseif ($dayTotal > 0) {
                 $plannedDays++;
@@ -215,6 +222,7 @@ final class MemoryService
                 'done' => $dayDone,
                 'rate' => $dayTotal > 0 ? Repo::rate($dayDone, $dayTotal) : null,
                 'rest' => $rest,
+                'holiday' => $isHoliday,
             ];
         }
 
@@ -224,6 +232,9 @@ final class MemoryService
             $day = $dayList[$i];
             if ($day['total'] <= 0) {
                 continue;
+            }
+            if (!empty($day['holiday'])) {
+                continue; // 法定节假日不算漏发，也不断连续漏发的计数
             }
             $isToday = $day['date'] === $to;
             $missed = $day['total'] - $day['done'];
@@ -240,7 +251,7 @@ final class MemoryService
 
         // 最常漏发的时段（按小时）
         $slotStmt = $pdo->prepare(
-            "SELECT s.minute_of_day
+            "SELECT dp.plan_date, s.minute_of_day
              FROM slots s JOIN day_plans dp ON dp.id = s.plan_id
              WHERE dp.account_id = ? AND dp.plan_date >= ? AND dp.plan_date <= ?
                AND dp.day_type = 'normal' AND s.checked_at IS NULL"
@@ -248,6 +259,9 @@ final class MemoryService
         $slotStmt->execute([$accountId, $from, $to]);
         $hours = [];
         foreach ($slotStmt->fetchAll() as $row) {
+            if (isset($holidays[(string) $row['plan_date']])) {
+                continue; // 法定节假日不算漏发
+            }
             $hour = intdiv((int) $row['minute_of_day'], 60);
             $hours[$hour] = ($hours[$hour] ?? 0) + 1;
         }
@@ -273,6 +287,9 @@ final class MemoryService
         $countedN = 0;
         $lateHours = [];
         foreach ($delayStmt->fetchAll() as $row) {
+            if (isset($holidays[(string) $row['plan_date']])) {
+                continue; // 法定节假日不进准时率与迟到统计
+            }
             $measured = Punctuality::measure(
                 (string) $row['plan_date'],
                 (int) $row['minute_of_day'],
@@ -319,6 +336,7 @@ final class MemoryService
             'to' => $to,
             'planned_days' => $plannedDays,
             'rest_days' => $restDays,
+            'holiday_days' => $holidayDays,
             'total' => $total,
             'done' => $done,
             'rate' => Repo::rate($done, $total),

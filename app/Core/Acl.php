@@ -18,7 +18,12 @@ final class Acl
     private const MEMBER_ALLOW = [
         // 登录与个人设置
         '#^(GET|POST|DELETE) /api/session$#',
+        '#^POST /api/session/(heartbeat|beacon-logout)$#',
         '#^PATCH /api/(password|preferences)$#',
+        // 微信扫码登录与绑定（自己绑自己）
+        '#^GET /api/wechat/(qr|binding)$#',
+        '#^POST /api/wechat/bind$#',
+        '#^DELETE /api/wechat/binding$#',
         // 看排期、勾选、整行完成、发布助手
         '#^GET /api/(day|week)$#',
         // 按规则把当天的排期补齐（只生成、不改已有排期）：成员打开页面时如果计划任务还没跑，需要它
@@ -29,6 +34,7 @@ final class Acl
         // 便签
         '#^GET /api/notes$#',
         '#^POST /api/notes$#',
+        '#^POST /api/notes/batch$#',
         '#^PATCH /api/notes/\d+$#',
         '#^DELETE /api/notes/\d+$#',
         // 记忆：看得到、可以写备注；AI 分析要管理员
